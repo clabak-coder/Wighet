@@ -1,0 +1,761 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts <<'EOF_LW'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LessonWidget"
+          include(":app")
+          EOF_LW
+          cat > build.gradle.kts <<'EOF_LW'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_LW
+          cat > gradle.properties <<'EOF_LW'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF_LW
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_LW'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.lessonwidget"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.lessonwidget"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_LW'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_menu_my_calendar"
+                  android:label="Расписание"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SyncJobService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_JOB_SERVICE" />
+
+                  <receiver
+                      android:name=".LessonWidget"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                          <action android:name="com.example.lessonwidget.REFRESH" />
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF_LW
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF_LW'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="250dp"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF_LW
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/widget.xml <<'EOF_LW'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:orientation="vertical"
+              android:padding="14dp">
+
+              <TextView
+                  android:id="@+id/header"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:textColor="#FFFFFF"
+                  android:textSize="17sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/lessons"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:lineSpacingExtra="3dp"
+                  android:textColor="#FFFFFF"
+                  android:textSize="13sp" />
+          </LinearLayout>
+          EOF_LW
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF_LW'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#CC000000" />
+              <corners android:radius="22dp" />
+          </shape>
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/Schedule.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import java.util.Calendar
+
+          data class Lesson(val subject: String, val room: String)
+
+          // Один урок за сегодня (с сайта или из резервного расписания).
+          data class DayLesson(
+              val num: Int,
+              val subject: String,
+              val start: Int,     // минуты от полуночи
+              val end: Int,
+              val room: String,
+              val grades: String  // например "5" или "4 5" или "н"; пусто, если оценки нет
+          )
+
+          object Schedule {
+              // Резервное расписание: показывается, пока с сайта ничего не загрузилось.
+              val starts = intArrayOf(510, 560, 610, 660, 720, 775, 825)
+              val ends = intArrayOf(550, 600, 650, 700, 760, 815, 865)
+
+              private val days: Map<Int, List<Lesson>> = mapOf(
+                  Calendar.MONDAY to listOf(
+                      Lesson("Разговоры о важном", "Г-210"),
+                      Lesson("Англ.яз.", "Г-303"),
+                      Lesson("Биология", "Г-210"),
+                      Lesson("Физкультура", "Спортзал А-106"),
+                      Lesson("Рус. язык", "Г-401"),
+                      Lesson("Геометрия", "Г-302"),
+                      Lesson("История", "Г-404")
+                  ),
+                  Calendar.TUESDAY to listOf(
+                      Lesson("История", "В-205"),
+                      Lesson("Алгебра", "Г-302"),
+                      Lesson("Рус. язык", "Г-401"),
+                      Lesson("Рус. язык", "Г-401"),
+                      Lesson("География", "Г-214"),
+                      Lesson("Музыка", "В-205"),
+                      Lesson("Среды жизни на планете", "Г-105")
+                  ),
+                  Calendar.WEDNESDAY to listOf(
+                      Lesson("ИИ и ИБ", "Г-210"),
+                      Lesson("Литература", "Г-401"),
+                      Lesson("Информатика", "Б-404"),
+                      Lesson("ИЗО", "Б-201"),
+                      Lesson("Физкультура", "Спортзал А-106"),
+                      Lesson("Алгебра", "Г-302"),
+                      Lesson("Вероятность и статистика", "Г-302")
+                  ),
+                  Calendar.THURSDAY to listOf(
+                      Lesson("Россия - мои горизонты", "Г-210"),
+                      Lesson("Физика", "Г-210"),
+                      Lesson("Геометрия", "Г-302"),
+                      Lesson("Англ.яз.", "Б-201"),
+                      Lesson("Рус. язык", "Г-401"),
+                      Lesson("Труд", "А-102"),
+                      Lesson("Труд", "А-102")
+                  ),
+                  Calendar.FRIDAY to listOf(
+                      Lesson("История", "В-205"),
+                      Lesson("Англ.яз.", "Г-214"),
+                      Lesson("Алгебра", "Г-302"),
+                      Lesson("Литература", "Г-401"),
+                      Lesson("Физика", "Г-210"),
+                      Lesson("Химия вокруг нас", "Г-108"),
+                      Lesson("География", "Г-214")
+                  )
+              )
+
+              fun fallback(dayOfWeek: Int): List<DayLesson> =
+                  (days[dayOfWeek] ?: emptyList()).mapIndexed { i, l ->
+                      DayLesson(i + 1, l.subject, starts[i], ends[i], l.room, "")
+                  }
+
+              fun fmt(minutes: Int): String =
+                  "${minutes / 60}:${(minutes % 60).toString().padStart(2, '0')}"
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/SiteParser.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          // Разбирает видимый текст страницы Дневник.ру (document.body.innerText).
+          // Ожидаемый формат блока дня:
+          //   ВТ, 1 дек., сегодня
+          //   1.
+          //   История
+          //   8:30 - 9:10, В-205
+          //   б                      <- оценка / отметка (может отсутствовать)
+          //   п. 9 и конспект ...    <- домашнее задание (может отсутствовать)
+          object SiteParser {
+              private val dayHeader = Regex("""^[А-ЯЁ]{2},\s*\d{1,2}\s+\p{L}+\.?.*$""")
+              private val numLine = Regex("""^(\d{1,2})\.$""")
+              private val timeLine = Regex("""^(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})(?:,\s*(.*))?$""")
+              private val gradeLine = Regex("""^([2-5]|[нНбБ])([\s,/]+([2-5]|[нНбБ]))*$""")
+
+              private fun isLessonStart(block: List<String>, i: Int): Boolean =
+                  i + 2 < block.size && numLine.matches(block[i]) && timeLine.matches(block[i + 2])
+
+              /** null — блок «сегодня» на странице не найден (не вошли / страница другая). */
+              fun parseToday(text: String): List<DayLesson>? {
+                  val lines = text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                  val startIdx = lines.indexOfFirst { dayHeader.matches(it) && it.contains("сегодня") }
+                  if (startIdx < 0) return null
+
+                  var endIdx = lines.size
+                  for (i in startIdx + 1 until lines.size) {
+                      if (dayHeader.matches(lines[i])) { endIdx = i; break }
+                  }
+                  val block = lines.subList(startIdx + 1, endIdx)
+
+                  val result = ArrayList<DayLesson>()
+                  var i = 0
+                  while (i < block.size) {
+                      if (isLessonStart(block, i)) {
+                          val num = numLine.matchEntire(block[i])!!.groupValues[1].toInt()
+                          val subject = block[i + 1]
+                          val t = timeLine.matchEntire(block[i + 2])!!
+                          val start = t.groupValues[1].toInt() * 60 + t.groupValues[2].toInt()
+                          val end = t.groupValues[3].toInt() * 60 + t.groupValues[4].toInt()
+                          val room = t.groupValues[5].trim()
+
+                          var j = i + 3
+                          var grades = ""
+                          if (j < block.size && gradeLine.matches(block[j])) {
+                              grades = block[j]
+                              j++
+                          }
+                          // всё до следующего урока — домашнее задание (в виджете не показываем)
+                          while (j < block.size && !isLessonStart(block, j)) j++
+
+                          result.add(DayLesson(num, subject, start, end, room, grades))
+                          i = j
+                      } else {
+                          i++
+                      }
+                  }
+                  return result
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/Today.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          object Today {
+              private const val PREFS = "site"
+
+              fun load(context: Context, dateKey: String, dayOfWeek: Int): List<DayLesson> {
+                  val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  if (p.getString("date", "") == dateKey) {
+                      try {
+                          val arr = JSONArray(p.getString("lessons", "[]"))
+                          val list = ArrayList<DayLesson>()
+                          for (i in 0 until arr.length()) {
+                              val o = arr.getJSONObject(i)
+                              list.add(
+                                  DayLesson(
+                                      o.getInt("num"), o.getString("subject"),
+                                      o.getInt("start"), o.getInt("end"),
+                                      o.getString("room"), o.getString("grades")
+                                  )
+                              )
+                          }
+                          if (list.isNotEmpty()) return list
+                      } catch (e: Exception) {
+                          // повреждённые данные — используем резервное расписание
+                      }
+                  }
+                  return Schedule.fallback(dayOfWeek)
+              }
+
+              fun save(context: Context, dateKey: String, lessons: List<DayLesson>) {
+                  val arr = JSONArray()
+                  for (l in lessons) {
+                      arr.put(
+                          JSONObject()
+                              .put("num", l.num).put("subject", l.subject)
+                              .put("start", l.start).put("end", l.end)
+                              .put("room", l.room).put("grades", l.grades)
+                      )
+                  }
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("date", dateKey)
+                      .putString("lessons", arr.toString())
+                      .apply()
+              }
+
+              fun needLogin(context: Context): Boolean =
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("needLogin", false)
+
+              fun setNeedLogin(context: Context, value: Boolean) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putBoolean("needLogin", value).apply()
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/Web.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import android.content.Context
+          import android.webkit.CookieManager
+          import android.webkit.WebView
+          import org.json.JSONTokener
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Web {
+              const val URL = "https://dnevnik.ru/r/tambovskaya/userfeed"
+              const val JS = "(function(){return document.body.innerText;})()"
+
+              fun setup(wv: WebView) {
+                  val s = wv.settings
+                  s.javaScriptEnabled = true
+                  s.domStorageEnabled = true
+                  // Убираем метку WebView, чтобы сайты не считали это встроенным браузером
+                  s.userAgentString = s.userAgentString.replace("; wv", "")
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(wv, true)
+              }
+
+              // evaluateJavascript возвращает строку в JSON-кавычках
+              fun decode(js: String?): String {
+                  if (js == null || js == "null") return ""
+                  return try {
+                      JSONTokener(js).nextValue() as? String ?: ""
+                  } catch (e: Exception) {
+                      ""
+                  }
+              }
+          }
+
+          object Sync {
+              /** true — расписание на странице найдено и сохранено. */
+              fun handle(context: Context, pageText: String): Boolean {
+                  val lessons = SiteParser.parseToday(pageText) ?: return false
+                  val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                  Today.save(context, dateKey, lessons)
+                  Today.setNeedLogin(context, false)
+                  LessonWidget.refreshAll(context)
+                  return true
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/SyncJobService.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import android.app.job.JobInfo
+          import android.app.job.JobParameters
+          import android.app.job.JobScheduler
+          import android.app.job.JobService
+          import android.content.ComponentName
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+
+          // Раз в ~15 минут открывает страницу Дневник.ру в скрытом WebView
+          // (с теми же cookies, что и после входа) и обновляет данные виджета.
+          class SyncJobService : JobService() {
+              private val handler = Handler(Looper.getMainLooper())
+              private var webView: WebView? = null
+              private var pending: Runnable? = null
+              private var finished = false
+
+              override fun onStartJob(params: JobParameters): Boolean {
+                  finished = false
+                  val wv = WebView(applicationContext)
+                  webView = wv
+                  Web.setup(wv)
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          pending?.let { handler.removeCallbacks(it) }
+                          val r = Runnable { extract(view, params) }
+                          pending = r
+                          handler.postDelayed(r, 5000) // ждём, пока страница дорисуется
+                      }
+                  }
+                  wv.loadUrl(Web.URL)
+
+                  handler.postDelayed({
+                      if (!finished) {
+                          Today.setNeedLogin(applicationContext, true)
+                          LessonWidget.refreshAll(applicationContext)
+                          finish(params)
+                      }
+                  }, 40000)
+                  return true
+              }
+
+              private fun extract(view: WebView, params: JobParameters) {
+                  view.evaluateJavascript(Web.JS) { value ->
+                      if (!finished && Sync.handle(applicationContext, Web.decode(value))) {
+                          finish(params)
+                      }
+                  }
+              }
+
+              private fun finish(params: JobParameters) {
+                  if (finished) return
+                  finished = true
+                  handler.removeCallbacksAndMessages(null)
+                  webView?.destroy()
+                  webView = null
+                  jobFinished(params, false)
+              }
+
+              override fun onStopJob(params: JobParameters): Boolean {
+                  finished = true
+                  handler.removeCallbacksAndMessages(null)
+                  webView?.destroy()
+                  webView = null
+                  return true
+              }
+
+              companion object {
+                  private const val JOB_ID = 1001
+
+                  fun schedule(context: Context) {
+                      val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                      if (js.getPendingJob(JOB_ID) != null) return
+                      val info = JobInfo.Builder(JOB_ID, ComponentName(context, SyncJobService::class.java))
+                          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                          .setPeriodic(15 * 60 * 1000L)
+                          .setPersisted(true)
+                          .build()
+                      js.schedule(info)
+                  }
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/MainActivity.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+              private lateinit var status: TextView
+              private val handler = Handler(Looper.getMainLooper())
+              private var pending: Runnable? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (8 * resources.displayMetrics.density).toInt()
+
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  val button = Button(this).apply {
+                      text = "Обновить виджет"
+                      setOnClickListener { extract() }
+                  }
+                  status = TextView(this).apply {
+                      text = "Войдите в Дневник.ру. Виджет обновится сам."
+                      textSize = 13f
+                      setPadding(pad, 0, 0, 0)
+                  }
+                  bar.addView(button)
+                  bar.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                  web = WebView(this)
+                  Web.setup(web)
+                  web.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          pending?.let { handler.removeCallbacks(it) }
+                          val r = Runnable { extract() }
+                          pending = r
+                          handler.postDelayed(r, 4000)
+                      }
+                  }
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(bar)
+                  root.addView(web, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                  setContentView(root)
+
+                  web.loadUrl(Web.URL)
+                  SyncJobService.schedule(this)
+                  LessonWidget.refreshAll(this)
+              }
+
+              private fun extract() {
+                  web.evaluateJavascript(Web.JS) { value ->
+                      val ok = Sync.handle(this, Web.decode(value))
+                      status.text = if (ok) "Виджет обновлён" else "Расписание на странице не найдено"
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (web.canGoBack()) web.goBack() else super.onBackPressed()
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  web.destroy()
+                  super.onDestroy()
+              }
+          }
+          EOF_LW
+          mkdir -p app/src/main/java/com/example/lessonwidget
+          cat > app/src/main/java/com/example/lessonwidget/LessonWidget.kt <<'EOF_LW'
+          package com.example.lessonwidget
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.text.Spannable
+          import android.text.SpannableStringBuilder
+          import android.text.style.ForegroundColorSpan
+          import android.widget.RemoteViews
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          class LessonWidget : AppWidgetProvider() {
+
+              override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+                  val views = build(context)
+                  for (id in ids) manager.updateAppWidget(id, views)
+                  scheduleNext(context)
+                  SyncJobService.schedule(context)
+              }
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  super.onReceive(context, intent)
+                  when (intent.action) {
+                      ACTION_REFRESH,
+                      Intent.ACTION_BOOT_COMPLETED,
+                      Intent.ACTION_TIME_CHANGED,
+                      Intent.ACTION_TIMEZONE_CHANGED -> {
+                          refreshAll(context)
+                          SyncJobService.schedule(context)
+                      }
+                  }
+              }
+
+              companion object {
+                  const val ACTION_REFRESH = "com.example.lessonwidget.REFRESH"
+                  private val RED = Color.parseColor("#FF3B30")
+                  private val GREEN = Color.parseColor("#34C759")
+                  private val YELLOW = Color.parseColor("#FFCC00")
+
+                  fun refreshAll(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(ComponentName(context, LessonWidget::class.java))
+                      if (ids.isNotEmpty()) {
+                          val views = build(context)
+                          for (id in ids) manager.updateAppWidget(id, views)
+                      }
+                      scheduleNext(context)
+                  }
+
+                  private fun todayLessons(context: Context): List<DayLesson> {
+                      val cal = Calendar.getInstance()
+                      val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                      return Today.load(context, dateKey, cal.get(Calendar.DAY_OF_WEEK))
+                  }
+
+                  private fun build(context: Context): RemoteViews {
+                      val cal = Calendar.getInstance()
+                      val now = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                      val lessons = todayLessons(context)
+
+                      val header = when {
+                          lessons.isEmpty() -> "Сегодня выходной"
+                          now < lessons.first().start ->
+                              "Уроки начнутся в ${Schedule.fmt(lessons.first().start)}"
+                          now >= lessons.last().end -> "Уроки закончились"
+                          else -> {
+                              var text = ""
+                              for (l in lessons) {
+                                  if (now < l.end) {
+                                      text = if (now >= l.start) {
+                                          "Сейчас: ${l.num} урок · до ${Schedule.fmt(l.end)}"
+                                      } else {
+                                          "Перемена · ${l.num} урок в ${Schedule.fmt(l.start)}"
+                                      }
+                                      break
+                                  }
+                              }
+                              text
+                          }
+                      }
+
+                      val sb = SpannableStringBuilder()
+                      for ((i, l) in lessons.withIndex()) {
+                          val (icon, color) = when {
+                              now >= l.end -> "✅" to RED
+                              now >= l.start -> "▶" to Color.WHITE
+                              else -> "❌" to GREEN
+                          }
+                          var line = "$icon ${l.num}. ${Schedule.fmt(l.start)}-${Schedule.fmt(l.end)}  ${l.subject}"
+                          if (l.room.isNotBlank()) line += " · ${l.room}"
+                          if (l.grades.isNotBlank()) line += "  [${l.grades}]"
+                          val start = sb.length
+                          sb.append(line)
+                          sb.setSpan(
+                              ForegroundColorSpan(color), start, sb.length,
+                              Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                          )
+                          if (i < lessons.size - 1) sb.append("\n")
+                      }
+
+                      if (Today.needLogin(context)) {
+                          if (sb.isNotEmpty()) sb.append("\n")
+                          val start = sb.length
+                          sb.append("⚠ Данные не обновились. Откройте приложение и войдите.")
+                          sb.setSpan(
+                              ForegroundColorSpan(YELLOW), start, sb.length,
+                              Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                          )
+                      }
+
+                      val views = RemoteViews(context.packageName, R.layout.widget)
+                      views.setTextViewText(R.id.header, header)
+                      views.setTextViewText(R.id.lessons, sb)
+
+                      val open = PendingIntent.getActivity(
+                          context, 0, Intent(context, MainActivity::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      views.setOnClickPendingIntent(R.id.root, open)
+                      return views
+                  }
+
+                  // Следующее обновление ставится ровно на ближайшую границу урока/перемены.
+                  private fun scheduleNext(context: Context) {
+                      val cal = Calendar.getInstance()
+                      val now = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                      val lessons = todayLessons(context)
+                      val points = lessons.map { it.start } + lessons.map { it.end }
+                      val next = points.filter { it > now }.minOrNull()
+
+                      val trigger = Calendar.getInstance().apply {
+                          set(Calendar.SECOND, 0)
+                          set(Calendar.MILLISECOND, 0)
+                          if (next != null) {
+                              set(Calendar.HOUR_OF_DAY, next / 60)
+                              set(Calendar.MINUTE, next % 60)
+                          } else {
+                              add(Calendar.DAY_OF_YEAR, 1)
+                              set(Calendar.HOUR_OF_DAY, 0)
+                              set(Calendar.MINUTE, 1)
+                          }
+                      }
+
+                      val intent = Intent(context, LessonWidget::class.java).setAction(ACTION_REFRESH)
+                      val pi = PendingIntent.getBroadcast(
+                          context, 1, intent,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger.timeInMillis, pi)
+                  }
+              }
+          }
+          EOF_LW
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LessonWidget-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
